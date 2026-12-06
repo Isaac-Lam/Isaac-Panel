@@ -40,7 +40,7 @@ export function createApp() {
   app.all('/api/*', c => api(c, -1, 'Not found'))
   app.all('*', async (c) => {
     if (c.env.ASSETS)
-      return c.env.ASSETS.fetch(c.req.raw)
+      return c.env.ASSETS.fetch(c.req.raw as never)
     return c.text('Not Found', 404)
   })
 

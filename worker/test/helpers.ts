@@ -95,18 +95,51 @@ class SqliteD1 {
   }
 }
 
+export class MemoryR2 {
+  readonly objects = new Map<string, { body: Uint8Array, contentType?: string }>()
+
+  async put(key: string, value: ArrayBuffer | Uint8Array | string, opts?: { httpMetadata?: { contentType?: string } }) {
+    const body = typeof value === 'string'
+      ? new TextEncoder().encode(value)
+      : value instanceof Uint8Array
+        ? value
+        : new Uint8Array(value)
+    this.objects.set(key, { body, contentType: opts?.httpMetadata?.contentType })
+  }
+
+  async get(key: string) {
+    const row = this.objects.get(key)
+    if (!row)
+      return null
+    const bytes = row.body
+    return {
+      httpMetadata: { contentType: row.contentType },
+      async arrayBuffer() {
+        return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      },
+    }
+  }
+
+  async delete(key: string) {
+    this.objects.delete(key)
+  }
+}
+
 export interface TestEnv extends Env {
   kv: MemoryKV
+  bucket: MemoryR2
   sqlite: SqliteDatabase
 }
 
 export function createTestEnv(overrides: Partial<Env> = {}): TestEnv {
   const sqlite = new DatabaseSync(':memory:')
   const kv = new MemoryKV()
+  const bucket = new MemoryR2()
   const env: TestEnv = {
     DB: new SqliteD1(sqlite) as unknown as D1Database,
     KV: kv as unknown as KVNamespace,
-    BUCKET: {} as R2Bucket,
+    BUCKET: bucket as unknown as R2Bucket,
+    bucket,
     ASSETS: {
       fetch: async () => new Response('asset-miss', { status: 404 }),
     } as unknown as Fetcher,

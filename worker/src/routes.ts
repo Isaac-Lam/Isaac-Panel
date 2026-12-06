@@ -7,6 +7,9 @@ import { publicMode, publicUserId, requireAdmin, requireLogin } from './middlewa
 import { hashPassword, verifyPassword } from './password'
 import { clearLoginFailure, clearPasswordFailure, isLoginRateLimited, isPasswordRateLimited, recordLoginFailure, recordPasswordFailure } from './rateLimit'
 import type { RateLimitKV } from './rateLimit'
+import { registerFileRoutes } from './files'
+import { registerIconRoutes } from './icons'
+import { registerPanelRoutes } from './panel'
 import { deleteSession, parseSessionValue, saveSession } from './session'
 import { findUserById, findUserByToken, findUserByUsername, getSetting, upsertSetting } from './users'
 
@@ -105,6 +108,10 @@ function isValidHeadImage(raw: string) {
 const SECURITY_NOTE = 'Online upgrade is disabled on Cloudflare Workers.'
 
 export function registerRoutes(app: AppHono) {
+  registerPanelRoutes(app)
+  registerFileRoutes(app)
+  registerIconRoutes(app)
+
   app.post('/api/login', async (c) => {
     const body = await readJson(c)
     if (!body)
@@ -632,16 +639,6 @@ export function registerRoutes(app: AppHono) {
     return okList(c, list, list.length)
   })
 
-  const deferredIcon = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#e5e7eb"/></svg>`
-  const preview = (c: { body: (data: string, status: number, headers: Record<string, string>) => Response }) => {
-    return c.body(deferredIcon, 200, {
-      'content-type': 'image/svg+xml; charset=utf-8',
-      'cache-control': 'public, max-age=60',
-    })
-  }
-  app.get('/api/panel/icon/site/preview/:id', c => preview(c))
-  app.get('/api/panel/icon/igoutu/preview/:id', c => preview(c))
-  app.get('/api/panel/icon/iconify/preview/:prefix/:name', c => preview(c))
 }
 
 async function loadLoginAppearance(env: Env) {

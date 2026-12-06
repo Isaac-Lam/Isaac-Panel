@@ -10,6 +10,10 @@ export interface Env {
   SESSION_SECRET?: string
   RESEND_API_KEY?: string
   RESEND_FROM?: string
+  /** Test/runtime override. Production uses global fetch. */
+  ICON_FETCH?: typeof fetch
+  /** Test/runtime override for DNS answers used by SSRF checks. */
+  DNS_LOOKUP?: (host: string) => Promise<string[]>
 }
 
 export interface UserRow {

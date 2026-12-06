@@ -30,8 +30,9 @@ describe('public system routes', () => {
       '/api/panel/icon/iconify/preview/mdi/home',
     ]) {
       const res = await app.request(path, { method: 'GET' }, env)
-      expect(res.status).toBe(200)
-      expect(res.headers.get('content-type')).toContain('image/svg+xml')
+      const body = await res.text()
+      expect(res.status).not.toBe(401)
+      expect(body).not.toMatch(/"code"\s*:\s*1000/)
     }
 
     const check = await callApi(app, env, '/api/system/update/check', { body: {} })
