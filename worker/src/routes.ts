@@ -4,7 +4,7 @@ import type { AppVariables, Env, UserRow } from './env'
 import { MODE1, MODE2, VERSION_CODE, VERSION_NAME } from './env'
 import { asNumber, clientIp, errorByCode, errorCode, errorDatabase, errorMsg, errorParam, ok, okList, randomFrom, randomHex, readJson, runeLength, text, wantsEnglish } from './http'
 import { publicMode, publicUserId, requireAdmin, requireLogin } from './middleware'
-import { hashPassword, verifyPassword } from './password'
+import { hashPassword, overBudgetMessage, verifyPassword } from './password'
 import { clearLoginFailure, clearPasswordFailure, isLoginRateLimited, isPasswordRateLimited, recordLoginFailure, recordPasswordFailure } from './rateLimit'
 import type { RateLimitKV } from './rateLimit'
 import { registerFileRoutes } from './files'
@@ -153,6 +153,8 @@ export function registerRoutes(app: AppHono) {
       return errorByCode(c, 1003)
     }
     const verified = await verifyPassword(user.password, password)
+    if (verified.overBudget)
+      return errorCode(c, 1008, overBudgetMessage(wantsEnglish(c)))
     if (!verified.matched) {
       await recordLoginFailure(kv, ip, username, now)
       return errorByCode(c, 1003)
@@ -269,6 +271,8 @@ export function registerRoutes(app: AppHono) {
     if (!user)
       return errorParam(c, 'user query failed')
     const verified = await verifyPassword(user.password, oldPassword)
+    if (verified.overBudget)
+      return errorCode(c, 1008, overBudgetMessage(wantsEnglish(c)))
     if (!verified.matched) {
       await recordPasswordFailure(kv, user.id, now)
       return errorByCode(c, 1007)
@@ -536,6 +540,8 @@ export function registerRoutes(app: AppHono) {
     const userIds = Array.isArray(body.userIds) ? body.userIds.map(asNumber).filter(id => id > 0) : []
     if (userIds.length === 0)
       return ok(c)
+    if (userIds.length > 40)
+      return errorMsg(c, '单次最多删除 40 个账号，请分批操作')
     const admins = await c.env.DB.prepare(
       'SELECT id FROM user WHERE role = 1 AND status = 1 AND deleted_at IS NULL',
     ).all<{ id: number }>()
@@ -549,14 +555,15 @@ export function registerRoutes(app: AppHono) {
     if (remaining === 0)
       return errorByCode(c, 1201)
     const now = new Date().toISOString()
-    for (const id of userIds) {
-      await c.env.DB.prepare('UPDATE item_icon SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id).run()
-      await c.env.DB.prepare('UPDATE item_icon_group SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id).run()
-      await c.env.DB.prepare('UPDATE module_config SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id).run()
-      await c.env.DB.prepare('DELETE FROM user_config WHERE user_id = ?').bind(id).run()
-      await c.env.DB.prepare('UPDATE file SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id).run()
-      await c.env.DB.prepare('DELETE FROM user WHERE id = ?').bind(id).run()
-    }
+    const statements = userIds.flatMap(id => [
+      c.env.DB.prepare('UPDATE item_icon SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id),
+      c.env.DB.prepare('UPDATE item_icon_group SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id),
+      c.env.DB.prepare('UPDATE module_config SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id),
+      c.env.DB.prepare('DELETE FROM user_config WHERE user_id = ?').bind(id),
+      c.env.DB.prepare('UPDATE file SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(now, id),
+      c.env.DB.prepare('DELETE FROM user WHERE id = ?').bind(id),
+    ])
+    await c.env.DB.batch(statements)
     return ok(c)
   })
 

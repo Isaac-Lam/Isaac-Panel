@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import bcrypt from 'bcryptjs'
 import { describe, expect, test } from 'vitest'
 import { callApi, createTestApp, createTestEnv } from './helpers'
 
@@ -167,7 +166,7 @@ describe('login and session', () => {
     expect(reused.json.code).toBe(1102)
   })
 
-  test('legacy triple-MD5 and bcrypt passwords upgrade to PBKDF2 after a successful login', async () => {
+  test('legacy triple-MD5 upgrades to PBKDF2 and bcrypt asks for a D1 reset', async () => {
     const env = createTestEnv()
     const app = createTestApp()
     await callApi(app, env, '/api/openness/loginConfig')
@@ -177,7 +176,7 @@ describe('login and session', () => {
       `INSERT INTO user (created_at, updated_at, username, password, name, status, role, mail) VALUES (?, ?, ?, ?, ?, 1, 2, ?)`,
     ).bind(new Date().toISOString(), new Date().toISOString(), 'legacy', md5Hash, 'Legacy', 'legacy@example.com').run()
 
-    const bcryptHash = bcrypt.hashSync('bcrypt-pass', 4).replace(/^\$2[ab]\$/, '$2y$')
+    const bcryptHash = '$2y$10$abcdefghijklmnopqrstuu0123456789ABCDEFGHIJKLMNOPQRSTU'
     await env.DB.prepare(
       `INSERT INTO user (created_at, updated_at, username, password, name, status, role, mail) VALUES (?, ?, ?, ?, ?, 1, 2, ?)`,
     ).bind(new Date().toISOString(), new Date().toISOString(), 'bcryptuser', bcryptHash, 'Bcrypt', 'bcrypt@example.com').run()
@@ -187,15 +186,16 @@ describe('login and session', () => {
     })
     expect(md5Login.json.code).toBe(0)
     const md5Row = await env.DB.prepare('SELECT password FROM user WHERE username = ?').bind('legacy').first<{ password: string }>()
-    expect(md5Row?.password.startsWith('pbkdf2$sha256$')).toBe(true)
+    expect(md5Row?.password.startsWith('pbkdf2$sha256$10000$')).toBe(true)
 
     const bcryptLogin = await callApi(app, env, '/api/login', {
       body: { username: 'bcryptuser', password: 'bcrypt-pass' },
     })
-    expect(bcryptLogin.json.code).toBe(0)
+    expect(bcryptLogin.json.code).toBe(1008)
+    expect(bcryptLogin.json.msg).toMatch(/免费版|Free/)
+    expect(bcryptLogin.json.msg).toMatch(/DEPLOY_CLOUDFLARE\.md/)
     const bcryptRow = await env.DB.prepare('SELECT password FROM user WHERE username = ?').bind('bcryptuser').first<{ password: string }>()
-    expect(bcryptRow?.password.startsWith('pbkdf2$sha256$')).toBe(true)
-    expect(bcryptRow?.password).not.toBe(bcryptHash)
+    expect(bcryptRow?.password).toBe(bcryptHash)
 
     const again = await callApi(app, env, '/api/login', {
       body: { username: 'legacy', password: 'legacy-pass' },

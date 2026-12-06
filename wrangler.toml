@@ -6,12 +6,13 @@ main = "worker/src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
-# API routes must hit the Worker. Static files are then fetched from ASSETS.
+# Only API and uploaded objects invoke the Worker. Other paths are static
+# assets and do not count as Worker requests on the Free plan.
 [assets]
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = true
+run_worker_first = [ "/api/*", "/uploads/*" ]
 
 [[d1_databases]]
 binding = "DB"

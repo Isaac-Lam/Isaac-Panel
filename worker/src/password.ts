@@ -1,8 +1,17 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
-import bcrypt from 'bcryptjs'
 
-export const PBKDF2_ITERATIONS = 100_000
-const PBKDF2_MAX_ITERATIONS = 600_000
+// Workers Free allows 10 ms of CPU per request, and D1/KV waits do not count.
+// On this machine, 10_000 PBKDF2-SHA256 iterations took a median 1.64 ms
+// (max 1.82 ms, 8 samples). A 3× slower edge CPU is still about 5 ms,
+// which leaves room for JSON, HMAC, and the rest of login. Hashes stored
+// with a higher iteration count are rejected instead of executed.
+export const PBKDF2_ITERATIONS = 10_000
+
+export function overBudgetMessage(english: boolean) {
+  return english
+    ? 'This password hash is too expensive for the Workers Free 10 ms CPU limit. Reset the password with the D1 steps in DEPLOY_CLOUDFLARE.md.'
+    : '该密码哈希超出 Workers 免费版 10ms CPU 限制，无法校验。请按 DEPLOY_CLOUDFLARE.md 中的 D1 步骤重置密码。'
+}
 
 export function safeEqual(a: string, b: string) {
   const left = Buffer.from(a)
@@ -58,13 +67,25 @@ export async function hashPassword(password: string) {
   return encoded
 }
 
-async function verifyPbkdf2(stored: string, plain: string) {
+export interface PasswordCheck {
+  matched: boolean
+  needsUpgrade: boolean
+  overBudget: boolean
+}
+
+function passwordMiss(): PasswordCheck {
+  return { matched: false, needsUpgrade: false, overBudget: false }
+}
+
+function verifyPbkdf2(stored: string, plain: string): Promise<PasswordCheck> | PasswordCheck {
   const parts = stored.split('$')
   if (parts.length !== 5 || parts[0] !== 'pbkdf2' || parts[1] !== 'sha256')
-    return false
+    return passwordMiss()
   const iterations = Number(parts[2])
-  if (!Number.isInteger(iterations) || iterations < 1 || iterations > PBKDF2_MAX_ITERATIONS)
-    return false
+  if (!Number.isInteger(iterations) || iterations < 1)
+    return passwordMiss()
+  if (iterations > PBKDF2_ITERATIONS)
+    return { matched: false, needsUpgrade: false, overBudget: true }
   let salt: Uint8Array
   let expected: Uint8Array
   try {
@@ -72,37 +93,29 @@ async function verifyPbkdf2(stored: string, plain: string) {
     expected = b64UrlToBytes(parts[4])
   }
   catch {
-    return false
+    return passwordMiss()
   }
   if (salt.byteLength === 0 || expected.byteLength === 0)
-    return false
-  const actual = await pbkdf2Bits(plain, salt, iterations)
-  if (actual.byteLength !== expected.byteLength)
-    return false
-  return timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+    return passwordMiss()
+  return pbkdf2Bits(plain, salt, iterations).then((actual) => {
+    if (actual.byteLength !== expected.byteLength)
+      return passwordMiss()
+    const matched = timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+    return { matched, needsUpgrade: false, overBudget: false }
+  })
 }
 
 export function isBcryptHash(stored: string) {
   return stored.startsWith('$2a$') || stored.startsWith('$2b$') || stored.startsWith('$2y$')
 }
 
-export async function verifyPassword(storedHash: string, plain: string): Promise<{ matched: boolean, needsUpgrade: boolean }> {
+export async function verifyPassword(storedHash: string, plain: string): Promise<PasswordCheck> {
   if (!storedHash)
-    return { matched: false, needsUpgrade: false }
-  if (storedHash.startsWith('pbkdf2$')) {
-    const matched = await verifyPbkdf2(storedHash, plain)
-    return { matched, needsUpgrade: false }
-  }
-  if (isBcryptHash(storedHash)) {
-    let matched = false
-    try {
-      matched = bcrypt.compareSync(plain, storedHash)
-    }
-    catch {
-      matched = false
-    }
-    return { matched, needsUpgrade: matched }
-  }
+    return passwordMiss()
+  if (storedHash.startsWith('pbkdf2$'))
+    return verifyPbkdf2(storedHash, plain)
+  if (isBcryptHash(storedHash))
+    return { matched: false, needsUpgrade: false, overBudget: true }
   const matched = safeEqual(storedHash, tripleMd5(plain))
-  return { matched, needsUpgrade: matched }
+  return { matched, needsUpgrade: matched, overBudget: false }
 }

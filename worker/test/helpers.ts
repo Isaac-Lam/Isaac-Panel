@@ -49,50 +49,79 @@ export class MemoryKV {
 }
 
 class SqliteD1 {
+  queries = 0
+
   constructor(private readonly db: SqliteDatabase) {}
 
-  prepare(sql: string) {
-    const db = this.db
+  private execute(sql: string, params: unknown[], count: boolean) {
+    if (count)
+      this.queries += 1
+    const statement = this.db.prepare(sql)
     return {
-      _params: [] as unknown[],
-      bind(...params: unknown[]) {
+      all<T>() {
+        const results = params.length ? statement.all(...params) : statement.all()
+        return { results: results as T[] }
+      },
+      first<T>() {
+        const row = params.length ? statement.get(...params) : statement.get()
+        return (row ?? null) as T | null
+      },
+      run() {
+        const info = params.length ? statement.run(...params) : statement.run()
         return {
-          all: async <T>() => {
-            const results = params.length ? db.prepare(sql).all(...params) : db.prepare(sql).all()
-            return { results: results as T[] }
-          },
-          first: async <T>() => {
-            const row = params.length ? db.prepare(sql).get(...params) : db.prepare(sql).get()
-            return (row ?? null) as T | null
-          },
-          run: async () => {
-            const info = params.length ? db.prepare(sql).run(...params) : db.prepare(sql).run()
-            return {
-              success: true,
-              meta: {
-                changes: Number(info.changes ?? 0),
-                last_row_id: Number(info.lastInsertRowid ?? 0),
-              },
-            }
+          success: true,
+          meta: {
+            changes: Number(info.changes ?? 0),
+            last_row_id: Number(info.lastInsertRowid ?? 0),
           },
         }
-      },
-      async all<T>() {
-        return this.bind().all<T>()
-      },
-      async first<T>() {
-        return this.bind().first<T>()
-      },
-      async run() {
-        return this.bind().run()
       },
     }
   }
 
+  prepare(sql: string) {
+    const self = this
+    const bound = (params: unknown[]) => ({
+      sql,
+      params,
+      all: async <T>() => self.execute(sql, params, true).all<T>(),
+      first: async <T>() => self.execute(sql, params, true).first<T>(),
+      run: async () => self.execute(sql, params, true).run(),
+    })
+    return {
+      bind(...params: unknown[]) {
+        return bound(params)
+      },
+      all<T>() {
+        return bound([]).all<T>()
+      },
+      first<T>() {
+        return bound([]).first<T>()
+      },
+      run() {
+        return bound([]).run()
+      },
+    }
+  }
+
+  async batch(statements: Array<{ sql: string, params: unknown[] }>) {
+    this.queries += 1
+    return statements.map(statement => this.execute(statement.sql, statement.params, false).run())
+  }
+
   async exec(sql: string) {
+    this.queries += 1
     this.db.exec(sql)
     return { count: 0, duration: 0 }
   }
+}
+
+export function d1QueryCount(env: TestEnv) {
+  return (env.DB as unknown as { queries: number }).queries
+}
+
+export function resetD1Queries(env: TestEnv) {
+  ;(env.DB as unknown as { queries: number }).queries = 0
 }
 
 export class MemoryR2 {

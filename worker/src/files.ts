@@ -8,11 +8,13 @@ type AppHono = import('hono').Hono<{ Bindings: Env, Variables: AppVariables }>
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_SVG_BYTES = 1024 * 1024
 const MAX_BATCH = 20
+const MAX_REQUEST_BYTES = 24 * 1024 * 1024
 const ALLOWED = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico'])
 const SVG_CSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'"
 
 interface StoredObject {
   arrayBuffer(): Promise<ArrayBuffer>
+  body?: ReadableStream
   httpMetadata?: { contentType?: string }
 }
 
@@ -106,8 +108,18 @@ function fileTypeOf(raw: string | undefined) {
   return value === 'icon' || value === 'wallpaper' ? value : ''
 }
 
+function requestTooLarge(c: AppContext) {
+  const raw = c.req.header('content-length')
+  if (!raw)
+    return false
+  const size = Number(raw)
+  return Number.isFinite(size) && size > MAX_REQUEST_BYTES
+}
+
 export function registerFileRoutes(app: AppHono) {
   app.post('/api/file/uploadImg', requireLogin, async (c) => {
+    if (requestTooLarge(c))
+      return errorMsg(c, '文件大小超出限制（单次请求最大 24MB）')
     const body = await c.req.parseBody()
     const file = body.imgfile
     if (!(file instanceof File))
@@ -121,6 +133,8 @@ export function registerFileRoutes(app: AppHono) {
   })
 
   app.post('/api/file/uploadFiles', requireLogin, async (c) => {
+    if (requestTooLarge(c))
+      return errorMsg(c, '文件大小超出限制（单次请求最大 24MB）')
     const body = await c.req.parseBody({ all: true })
     const raw = body['files[]']
     const files = Array.isArray(raw) ? raw : raw ? [raw] : []
@@ -128,6 +142,8 @@ export function registerFileRoutes(app: AppHono) {
     if (uploads.length > MAX_BATCH)
       return errorMsg(c, `单次最多上传 ${MAX_BATCH} 个文件`)
     const fileType = fileTypeOf(c.req.query('fileType'))
+    if (uploads.reduce((sum, file) => sum + file.size, 0) > MAX_REQUEST_BYTES)
+      return errorMsg(c, '文件大小超出限制（单次请求最大 24MB）')
     const succMap: Record<string, string> = {}
     const errFiles: string[] = []
     for (const file of uploads) {
@@ -180,6 +196,8 @@ export function registerFileRoutes(app: AppHono) {
     const ids = Array.isArray(body.ids) ? body.ids.map(asNumber).filter(id => id > 0) : []
     if (ids.length === 0)
       return ok(c)
+    if (ids.length > 20)
+      return errorMsg(c, '单次最多删除 20 个文件')
     const marks = ids.map(() => '?').join(', ')
     const rows = await c.env.DB.prepare(
       `SELECT id, src FROM file WHERE user_id = ? AND deleted_at IS NULL AND id IN (${marks})`,
@@ -209,7 +227,6 @@ export function registerFileRoutes(app: AppHono) {
     const object = await storeOf(c.env).get(key)
     if (!object)
       return c.text('not found', 404)
-    const bytes = await object.arrayBuffer()
     const type = object.httpMetadata?.contentType || (key.endsWith('.svg') ? 'image/svg+xml; charset=utf-8' : 'application/octet-stream')
     const headers: Record<string, string> = {
       'content-type': type,
@@ -218,6 +235,9 @@ export function registerFileRoutes(app: AppHono) {
     }
     if (key.endsWith('.svg') || type.includes('svg'))
       headers['content-security-policy'] = SVG_CSP
+    if (object.body)
+      return new Response(object.body, { status: 200, headers })
+    const bytes = await object.arrayBuffer()
     return c.body(new Blob([bytes]), 200, headers)
   })
 }

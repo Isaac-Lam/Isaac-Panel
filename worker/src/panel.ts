@@ -202,7 +202,10 @@ function prepareLinks(body: Record<string, unknown>, lanUrl: string) {
   return { ok: true as const, links: cleaned, lanUrl: cleaned[0]?.url ?? '' }
 }
 
-async function insertItem(env: Env, userId: number, groupId: number, body: Record<string, unknown>, sortFallback: number) {
+const ITEM_INSERT_SQL = `INSERT INTO item_icon (created_at, updated_at, icon_json, title, url, url_title, lan_url, extra_links_json, description, note, open_method, sort, pinned, item_icon_group_id, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+function itemInsertParams(userId: number, groupId: number, body: Record<string, unknown>, sortFallback: number) {
   const url = sanitizeUrl(body.url)
   if (!url.ok)
     return { ok: false as const, message: 'URL scheme must be http or https' }
@@ -217,65 +220,97 @@ async function insertItem(env: Env, userId: number, groupId: number, body: Recor
     return { ok: false as const, message: 'Icon configuration is too large' }
   const stamp = nowIso()
   const sort = asNumber(body.sort) || sortFallback
-  const inserted = await env.DB.prepare(
-    `INSERT INTO item_icon (created_at, updated_at, icon_json, title, url, url_title, lan_url, extra_links_json, description, note, open_method, sort, pinned, item_icon_group_id, user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    stamp,
-    stamp,
-    iconJson,
-    clip(String(body.title ?? '').trim(), 200),
-    url.url,
-    clip(String(body.urlTitle ?? '').trim(), 30),
-    links.lanUrl,
-    JSON.stringify(links.links),
-    clip(String(body.description ?? '').trim(), 1000),
-    clip(String(body.note ?? ''), 4000),
-    asNumber(body.openMethod) || 2,
-    sort,
-    body.pinned ? 1 : 0,
-    groupId,
-    userId,
-  ).run()
+  return {
+    ok: true as const,
+    params: [
+      stamp,
+      stamp,
+      iconJson,
+      clip(String(body.title ?? '').trim(), 200),
+      url.url,
+      clip(String(body.urlTitle ?? '').trim(), 30),
+      links.lanUrl,
+      JSON.stringify(links.links),
+      clip(String(body.description ?? '').trim(), 1000),
+      clip(String(body.note ?? ''), 4000),
+      asNumber(body.openMethod) || 2,
+      sort,
+      body.pinned ? 1 : 0,
+      groupId,
+      userId,
+    ],
+  }
+}
+
+async function insertItem(env: Env, userId: number, groupId: number, body: Record<string, unknown>, sortFallback: number) {
+  const prepared = itemInsertParams(userId, groupId, body, sortFallback)
+  if (!prepared.ok)
+    return prepared
+  const inserted = await env.DB.prepare(ITEM_INSERT_SQL).bind(...prepared.params).run()
   const row = await env.DB.prepare('SELECT * FROM item_icon WHERE id = ?').bind(inserted.meta?.last_row_id ?? 0).first<Record<string, unknown>>()
   return { ok: true as const, item: row ? mapItem(row) : null }
 }
 
+async function runBatch(env: Env, statements: ReturnType<ReturnType<Env['DB']['prepare']>['bind']>[]) {
+  if (statements.length === 0)
+    return []
+  return env.DB.batch(statements)
+}
+
 async function replaceGroups(env: Env, userId: number, groups: Array<Record<string, unknown>>, mode: 'append' | 'overwrite') {
+  const planned: Array<{ params: unknown[], items: unknown[][] }> = []
+  let skipped = 0
+  let itemTotal = 0
+  for (const group of groups) {
+    const title = String(group.title ?? '').trim()
+    const rawItems = (Array.isArray(group.items) ? group.items : Array.isArray(group.children) ? group.children : []) as Record<string, unknown>[]
+    if (!title) {
+      skipped += rawItems.length
+      continue
+    }
+    const stamp = nowIso()
+    const groupType = String(group.groupType ?? '').toLowerCase() === 'webpage' ? 'webpage' : 'website'
+    const itemParams: unknown[][] = []
+    let index = 0
+    for (const item of rawItems) {
+      index++
+      itemTotal++
+      const prepared = itemInsertParams(userId, 0, item, index)
+      if (!prepared.ok) {
+        skipped++
+        continue
+      }
+      itemParams.push(prepared.params)
+    }
+    planned.push({
+      params: [stamp, stamp, String(group.icon ?? ''), clip(title, 50), clip(String(group.description ?? ''), 1000), asNumber(group.sort) || 9999, groupType, group.isPrivate ? 1 : 0, userId],
+      items: itemParams,
+    })
+  }
+  if (planned.length + itemTotal > 1000)
+    return { groups: 0, items: 0, skippedItems: skipped, error: '单次导入最多 1000 个分组和图标，请拆开后再导入' }
   if (mode === 'overwrite') {
     const stamp = nowIso()
     await env.DB.prepare('UPDATE item_icon SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(stamp, userId).run()
     await env.DB.prepare('UPDATE item_icon_group SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL').bind(stamp, userId).run()
   }
-  let groupCount = 0
-  let itemCount = 0
-  let skipped = 0
-  for (const group of groups) {
-    const title = String(group.title ?? '').trim()
-    if (!title) {
-      skipped += Array.isArray(group.items) ? group.items.length : Array.isArray(group.children) ? (group.children as unknown[]).length : 0
-      continue
-    }
-    const stamp = nowIso()
-    const groupType = String(group.groupType ?? '').toLowerCase() === 'webpage' ? 'webpage' : 'website'
-    const inserted = await env.DB.prepare(
-      `INSERT INTO item_icon_group (created_at, updated_at, icon, title, description, sort, group_type, is_private, user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(stamp, stamp, String(group.icon ?? ''), clip(title, 50), clip(String(group.description ?? ''), 1000), asNumber(group.sort) || 9999, groupType, group.isPrivate ? 1 : 0, userId).run()
-    groupCount++
-    const groupId = inserted.meta?.last_row_id ?? 0
-    const items = (Array.isArray(group.items) ? group.items : Array.isArray(group.children) ? group.children : []) as Record<string, unknown>[]
-    let index = 0
-    for (const item of items) {
-      index++
-      const saved = await insertItem(env, userId, groupId, item, index)
-      if (saved.ok)
-        itemCount++
-      else
-        skipped++
+  if (planned.length === 0)
+    return { groups: 0, items: 0, skippedItems: skipped }
+  const groupResults = await runBatch(env, planned.map(group => env.DB.prepare(
+    `INSERT INTO item_icon_group (created_at, updated_at, icon, title, description, sort, group_type, is_private, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(...group.params)))
+  const itemStatements = []
+  for (let index = 0; index < planned.length; index++) {
+    const groupId = asNumber(groupResults[index]?.meta?.last_row_id)
+    for (const params of planned[index].items) {
+      params[13] = groupId
+      itemStatements.push(env.DB.prepare(ITEM_INSERT_SQL).bind(...params))
     }
   }
-  return { groups: groupCount, items: itemCount, skippedItems: skipped }
+  if (itemStatements.length > 0)
+    await runBatch(env, itemStatements)
+  return { groups: planned.length, items: itemStatements.length, skippedItems: skipped }
 }
 
 function manifestFromRows(groups: ReturnType<typeof mapGroup>[], items: ReturnType<typeof mapItem>[], userConfig: { panel?: unknown, searchEngine?: unknown } | null) {
@@ -340,9 +375,12 @@ async function loadUserBundle(env: Env, userId: number) {
 
 async function applyManifest(env: Env, userId: number, manifest: Record<string, unknown>, mode: 'append' | 'overwrite', importIcons: boolean, importStyle: boolean) {
   const icons = Array.isArray(manifest.icons) ? manifest.icons as Record<string, unknown>[] : []
-  let stats = { groups: 0, items: 0, skippedItems: 0 }
-  if (importIcons)
+  let stats: { groups: number, items: number, skippedItems: number, error?: string } = { groups: 0, items: 0, skippedItems: 0 }
+  if (importIcons) {
     stats = await replaceGroups(env, userId, icons, mode)
+    if (stats.error)
+      return { ...stats, files: 0, styleRestored: false }
+  }
   let styleRestored = false
   const userConfig = manifest.userConfig as { panel?: Record<string, unknown>, searchEngine?: Record<string, unknown> } | undefined
   if (importStyle && userConfig) {
@@ -455,9 +493,11 @@ export function registerPanelRoutes(app: AppHono) {
     const items = Array.isArray(body.sortItems) ? body.sortItems as Array<{ id?: number, sort?: number }> : []
     if (items.length > 500)
       return errorParam(c, 'Too many sort items (max 500)')
-    for (const item of items) {
-      await c.env.DB.prepare('UPDATE item_icon_group SET sort = ?, updated_at = ? WHERE user_id = ? AND id = ?').bind(asNumber(item.sort), nowIso(), c.get('user').id, asNumber(item.id)).run()
-    }
+    const now = nowIso()
+    const userId = c.get('user').id
+    await runBatch(c.env, items.map(item => c.env.DB.prepare(
+      'UPDATE item_icon_group SET sort = ?, updated_at = ? WHERE user_id = ? AND id = ?',
+    ).bind(asNumber(item.sort), now, userId, asNumber(item.id))))
     return ok(c)
   })
 
@@ -516,7 +556,8 @@ export function registerPanelRoutes(app: AppHono) {
     if (body.length > 100)
       return errorParam(c, 'Too many items in one batch (max 100)')
     const userId = c.get('user').id
-    const created = []
+    const pending: unknown[][] = []
+    const groupIds: number[] = []
     let index = 0
     for (const raw of body) {
       index++
@@ -524,14 +565,33 @@ export function registerPanelRoutes(app: AppHono) {
       const groupId = asNumber(item.itemIconGroupId)
       if (!groupId)
         return errorParam(c, `Item #${index}: group is mandatory`)
-      if (!await ownedGroup(c.env, userId, groupId))
-        return errorCode(c, 1005, '')
-      const saved = await insertItem(c.env, userId, groupId, item, index)
-      if (!saved.ok)
-        return errorParam(c, `Item #${index}: ${saved.message}`)
-      created.push(saved.item)
+      const prepared = itemInsertParams(userId, groupId, item, index)
+      if (!prepared.ok)
+        return errorParam(c, `Item #${index}: ${prepared.message}`)
+      pending.push(prepared.params)
+      groupIds.push(groupId)
     }
-    return ok(c, created)
+    const uniqueGroups = [...new Set(groupIds)]
+    const allowed = new Set<number>()
+    for (let offset = 0; offset < uniqueGroups.length; offset += 80) {
+      const slice = uniqueGroups.slice(offset, offset + 80)
+      const marks = slice.map(() => '?').join(', ')
+      const rows = await c.env.DB.prepare(
+        `SELECT id FROM item_icon_group WHERE user_id = ? AND deleted_at IS NULL AND id IN (${marks})`,
+      ).bind(userId, ...slice).all<{ id: number }>()
+      for (const row of rows.results ?? [])
+        allowed.add(asNumber(row.id))
+    }
+    if (groupIds.some(id => !allowed.has(id)))
+      return errorCode(c, 1005, '')
+    const inserted = await runBatch(c.env, pending.map(params => c.env.DB.prepare(ITEM_INSERT_SQL).bind(...params)))
+    const ids = inserted.map(row => asNumber(row.meta?.last_row_id)).filter(id => id > 0)
+    if (ids.length === 0)
+      return ok(c, [])
+    const marks = ids.map(() => '?').join(', ')
+    const rows = await c.env.DB.prepare(`SELECT * FROM item_icon WHERE id IN (${marks})`).bind(...ids).all<Record<string, unknown>>()
+    const byId = new Map((rows.results ?? []).map(row => [asNumber(row.id), mapItem(row)]))
+    return ok(c, ids.map(id => byId.get(id) ?? null))
   })
 
   app.post('/api/panel/itemIcon/getListByGroupId', publicMode, async (c) => {
@@ -593,11 +653,11 @@ export function registerPanelRoutes(app: AppHono) {
       return errorParam(c, 'Too many sort items (max 500)')
     if (!await ownedGroup(c.env, c.get('user').id, groupId))
       return errorCode(c, 1005, '')
-    for (const item of items) {
-      await c.env.DB.prepare(
-        'UPDATE item_icon SET item_icon_group_id = ?, sort = ?, updated_at = ? WHERE user_id = ? AND id = ?',
-      ).bind(groupId, asNumber(item.sort), nowIso(), c.get('user').id, asNumber(item.id)).run()
-    }
+    const now = nowIso()
+    const userId = c.get('user').id
+    await runBatch(c.env, items.map(item => c.env.DB.prepare(
+      'UPDATE item_icon SET item_icon_group_id = ?, sort = ?, updated_at = ? WHERE user_id = ? AND id = ?',
+    ).bind(groupId, asNumber(item.sort), now, userId, asNumber(item.id))))
     return ok(c)
   })
 
@@ -610,17 +670,25 @@ export function registerPanelRoutes(app: AppHono) {
       return ok(c)
     if (groups.length > 20)
       return errorParam(c, 'Too many groups in one batch')
+    const now = nowIso()
+    const userId = c.get('user').id
+    const statements = []
+    let itemCount = 0
     for (const group of groups) {
       const groupId = asNumber(group.itemIconGroupId)
-      if (!groupId || !await ownedGroup(c.env, c.get('user').id, groupId))
+      if (!groupId || !await ownedGroup(c.env, userId, groupId))
         return errorCode(c, 1005, '')
       const items = Array.isArray(group.sortItems) ? group.sortItems as Array<{ id?: number, sort?: number }> : []
+      itemCount += items.length
+      if (itemCount > 500)
+        return errorParam(c, 'Too many sort items (max 500)')
       for (const item of items) {
-        await c.env.DB.prepare(
+        statements.push(c.env.DB.prepare(
           'UPDATE item_icon SET item_icon_group_id = ?, sort = ?, updated_at = ? WHERE user_id = ? AND id = ?',
-        ).bind(groupId, asNumber(item.sort), nowIso(), c.get('user').id, asNumber(item.id)).run()
+        ).bind(groupId, asNumber(item.sort), now, userId, asNumber(item.id)))
       }
     }
+    await runBatch(c.env, statements)
     return ok(c)
   })
 
@@ -629,7 +697,10 @@ export function registerPanelRoutes(app: AppHono) {
     if (!body)
       return errorParam(c, 'invalid JSON')
     const groups = Array.isArray(body.groups) ? body.groups as Record<string, unknown>[] : []
-    return ok(c, await replaceGroups(c.env, c.get('user').id, groups, 'append'))
+    const imported = await replaceGroups(c.env, c.get('user').id, groups, 'append')
+    if (imported.error)
+      return errorMsg(c, imported.error)
+    return ok(c, imported)
   })
 
   app.post('/api/panel/itemIcon/importOverwrite', requireLogin, async (c) => {
@@ -637,7 +708,10 @@ export function registerPanelRoutes(app: AppHono) {
     if (!body)
       return errorParam(c, 'invalid JSON')
     const groups = Array.isArray(body.groups) ? body.groups as Record<string, unknown>[] : []
-    return ok(c, await replaceGroups(c.env, c.get('user').id, groups, 'overwrite'))
+    const imported = await replaceGroups(c.env, c.get('user').id, groups, 'overwrite')
+    if (imported.error)
+      return errorMsg(c, imported.error)
+    return ok(c, imported)
   })
 
   app.post('/api/panel/userConfig/set', requireLogin, async (c) => {
@@ -726,6 +800,8 @@ export function registerPanelRoutes(app: AppHono) {
     const file = form.file
     if (!(file instanceof Blob))
       return errorParam(c, 'Backup archive file is required')
+    if (file.size > 8 * 1024 * 1024)
+      return errorMsg(c, '备份文件超过 8MB，请缩小后再导入')
     let manifest: Record<string, unknown>
     try {
       const name = file instanceof File ? file.name : 'backup.zip'
@@ -737,6 +813,8 @@ export function registerPanelRoutes(app: AppHono) {
     if (String(manifest.format ?? '') !== 'ange-panel-backup' && !String(manifest.appName ?? ''))
       return errorParam(c, 'Unrecognized backup format')
     const result = await applyManifest(c.env, c.get('user').id, manifest, mode, importIcons, importStyle)
+    if (result.error)
+      return errorMsg(c, result.error)
     return ok(c, result)
   })
 }
