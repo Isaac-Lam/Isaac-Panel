@@ -23,6 +23,8 @@
 
 </div>
 
+This fork can be deployed to **Cloudflare Workers Free**: [install steps](#cloudflare-workers-free) · full tutorial (Chinese): [DEPLOY_CLOUDFLARE.md](./DEPLOY_CLOUDFLARE.md)
+
 ---
 
 ## ✨ Visual Tour & Key Features
@@ -186,7 +188,78 @@
 
 ---
 
+<a id="cloudflare-workers-free"></a>
+
+## Cloudflare Workers Free
+
+This is this fork's deploy path. Run every command from the **repository root**. This README does **not** deploy for you; you run the final `wrangler deploy` on your own Cloudflare account. The full 11-step tutorial, troubleshooting, and the free-plan limits appendix are in Chinese: [DEPLOY_CLOUDFLARE.md](./DEPLOY_CLOUDFLARE.md).
+
+Do not use a global Wrangler 3. Confirm this repo's Wrangler prints `4.171.0`:
+
+```bash
+pnpm --dir worker exec wrangler --version
+```
+
+You need Node.js 22, pnpm, and a Cloudflare account. Wrangler 4 does not support Node.js 16.
+
+Log in and copy the config:
+
+```bash
+pnpm --dir worker exec wrangler login
+cp wrangler.toml.example wrangler.toml
+```
+
+Create D1, KV, and R2. Free accounts are limited to 10 D1 databases.
+
+```bash
+pnpm --dir worker exec wrangler d1 create ange-panel
+pnpm --dir worker exec wrangler kv namespace create ange-panel-kv
+pnpm --dir worker exec wrangler r2 bucket create ange-panel-uploads
+```
+
+Replace the all-zero placeholders in `wrangler.toml`: `database_id` with the printed D1 `database_id`, and the KV `id` with the printed KV `id`. R2 needs no id; keep `bucket_name = "ange-panel-uploads"` matching the bucket you created. Do not put passwords in this file.
+
+Wrangler 4 D1 commands default to the local database. Apply migrations to your account with `--remote`:
+
+```bash
+pnpm --dir worker exec wrangler d1 migrations apply ange-panel --remote --config ../wrangler.toml
+```
+
+Set secrets. `ADMIN_USERNAME` and `ADMIN_PASSWORD` must be set as a pair. If both are unset, the first request creates `admin` / `admin`; change that password immediately after login. `SESSION_SECRET` is optional. Skip Resend if you do not need email. Each `secret put` publishes a version immediately, so you can run the dry-run below first.
+
+```bash
+pnpm --dir worker exec wrangler secret put ADMIN_USERNAME
+pnpm --dir worker exec wrangler secret put ADMIN_PASSWORD
+pnpm --dir worker exec wrangler secret put SESSION_SECRET
+pnpm --dir worker exec wrangler secret put RESEND_API_KEY
+pnpm --dir worker exec wrangler secret put RESEND_FROM
+```
+
+Deploy the committed `dist/`. Do not casually run `pnpm run build`, or the older Vite UI in `src/` can replace `dist/` and drop `dist/_headers`.
+
+Check first. `--dry-run` only packages the Worker and does not deploy:
+
+```bash
+pnpm --dir worker exec tsc --noEmit -p tsconfig.json
+pnpm --dir worker test
+WRANGLER_SEND_METRICS=false pnpm --dir worker exec wrangler deploy --dry-run --config ../wrangler.toml
+```
+
+When that looks right, deploy it yourself:
+
+```bash
+pnpm --dir worker exec wrangler deploy --config ../wrangler.toml
+```
+
+Open the Worker URL Wrangler prints and log in. If the password is still the default `admin` / `admin`, change it immediately.
+
+bcrypt accounts migrated from the old Go app are not verified online: login returns HTTP 200 with `code` `1008`. The reset must use `--remote` and single quotes around the hash. The exact commands are in [DEPLOY_CLOUDFLARE.md section 10](./DEPLOY_CLOUDFLARE.md#10-从旧版-go-应用迁-bcrypt-账号) (Chinese). Troubleshooting for leftover placeholder ids, a forgotten `--remote`, Error 1102, Error 1027, and private-network icons is in section 11 and the appendix of that same file.
+
+---
+
 ## 🐳 Docker Deployment (Recommended)
+
+Docker, Linux, and OpenWrt below are the original AnGe-Panel methods. This fork's Cloudflare Workers Free path is the previous section.
 
 ```bash
 docker run -d --name ange-panel --restart=unless-stopped \
@@ -283,6 +356,7 @@ Open `http://[YOUR_SERVER_IP]:3005` in your browser:
 
 - [中文文档](./README.md)
 - [English Documentation](./README_EN.md)
+- [Cloudflare Workers Free deploy tutorial (Chinese)](./DEPLOY_CLOUDFLARE.md)
 - [Changelog (UPDATELOG.md)](./UPDATELOG.md)
 
 ---
