@@ -1,10 +1,65 @@
 # AnGe-Panel 部署到 Cloudflare Workers 免费版
 
-明天按下面的顺序做。所有命令都在**仓库根目录**执行。本文不代替你发布：最后的 `wrangler deploy` 由你自己在自己的账号上运行。
+所有命令均在**仓库根目录**执行。下面提供两种部署方式：
+
+- **方式 A（推荐）**：通过 Cloudflare Dashboard 连接 GitHub 仓库自动构建部署（Workers Builds），无需本地配置 Wrangler。
+- **方式 B**：通过本机 Wrangler CLI 手动部署。
 
 不要在 `wrangler.toml` 里写 `limits.cpu_ms`。那是付费版才能提高 CPU 的配置，免费版固定 10 ms。
 
-## 1. 先准备这些
+## 方式 A：Cloudflare Dashboard 连接 GitHub 部署（Workers Builds）
+
+### A1. 创建 D1、KV、R2 资源
+
+在 Cloudflare 控制台提前创建以下 3 个资源，并记下 D1 与 KV 的 ID：
+
+1. **存储和数据库 → D1 SQLite 数据库**：创建名为 `ange-panel` 的数据库，记下 `database_id`（免费版最多 10 个 D1 数据库）。
+2. **存储和数据库 → Workers KV**：创建名为 `ange-panel-kv` 的命名空间，记下命名空间 `id`。
+3. **存储和数据库 → R2 对象存储**：创建名为 `ange-panel-uploads` 的存储桶。
+
+### A2. 连接仓库并配置构建参数
+
+进入 **计算 → Workers 和 Pages → 创建应用程序 → Continue with GitHub**，选择本仓库并按如下要求配置：
+
+- **项目名称**：默认即可（例如 `isaac-panel` 或 `ange-panel`，需与下方构建命令里替换的 `name` 保持一致）。
+- **构建变量**（展开「高级设置」添加，**必填**）：
+  - `NODE_VERSION` = `22`
+  - `SKIP_DEPENDENCY_INSTALL` = `true`（**必须设置**：仓库根目录是旧版前端工程，`pnpm-lock.yaml` 与 `package.json` 不一致；不跳过根目录自动安装会直接报 `ERR_PNPM_OUTDATED_LOCKFILE` 导致构建失败）
+- **构建命令**（**不要**使用 Cloudflare 自动检测填入的 `pnpm run build`，否则会用旧前端覆盖 `dist/` 并删掉 `dist/_headers`）：
+
+```bash
+sed -i 's/^name = "ange-panel"/name = "<你的Worker名称>"/; s/00000000-0000-0000-0000-000000000000/<你的D1_DATABASE_ID>/g; s/00000000000000000000000000000000/<你的KV_NAMESPACE_ID>/g' wrangler.toml && pnpm --dir worker install --no-frozen-lockfile
+```
+
+> 这样仓库里的 `wrangler.toml` 可以一直保留全 `0` 占位符，无需把个人 D1/KV ID 提交到公开仓库。
+
+- **部署命令**：
+
+```bash
+pnpm --dir worker exec wrangler deploy --config ../wrangler.toml
+```
+
+### A3. 配置运行时密钥（建议在首次访问面板前完成）
+
+Worker 创建后，进入 **设置 → 运行时变量和密钥**，为生产环境添加加密密钥：
+
+- `ADMIN_USERNAME`：管理员账号（例如 `admin`）
+- `ADMIN_PASSWORD`：管理员密码
+- `SESSION_SECRET`：可选，建议填写 32 字节随机十六进制字符串
+
+> `ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 必须成对设置，且需在首次 `/api/*` 请求初始化数据库前配置；否则会先创建默认账号 `admin` / `admin`。
+
+### A4. 初始化数据库并验证登录
+
+1. 推荐在 D1 数据库 `ange-panel` 的 **控制台** 中执行 `worker/migrations/0001_init.sql` 完成建表（新版 `worker/src/init.ts` 也已改为 `db.batch()` 自动建表兜底）。
+2. 确认 Worker **设置 → 绑定** 中已关联 `DB`、`KV`、`BUCKET`，打开 `https://<你的Worker名称>.<子域>.workers.dev/` 登录验证。
+3. 验证通过后，可在 Worker 的 **域** 页面绑定自定义域名。
+
+---
+
+## 方式 B：本地 Wrangler CLI 部署
+
+### 1. 先准备这些
 
 - Node.js 22。Wrangler 4 不支持 Node.js 16。
 - pnpm。
@@ -13,12 +68,13 @@
 
 ```bash
 node --version
+pnpm --dir worker install
 pnpm --dir worker exec wrangler --version
 ```
 
-第二行应打印 `4.171.0`（`worker/package.json` 里是 `wrangler@^4.171.0`）。如果打印的是 3.x，说明用错了 Wrangler。
+最后一行应打印 `4.171.0`（`worker/package.json` 里是 `wrangler@^4.171.0`）。如果打印的是 3.x，说明用错了 Wrangler。
 
-## 2. 登录
+### 2. 登录
 
 ```bash
 pnpm --dir worker exec wrangler login
@@ -26,15 +82,17 @@ pnpm --dir worker exec wrangler login
 
 浏览器里确认登录的是你要部署的那个账号。
 
-## 3. 复制配置
+### 3. 准备配置
+
+仓库已内置含全 `0` 占位符的 `wrangler.toml`（供本地 `--dry-run` 使用）；如需重置可重新复制模板：
 
 ```bash
 cp wrangler.toml.example wrangler.toml
 ```
 
-模板里的 D1 `database_id` 和 KV `id` 全是 0，不能直接发布。不要把密码或 API key 写进这个文件。
+模板里的 D1 `database_id` 和 KV `id` 全是 0，不能直接发布。**不要把真实 ID、密码或 API key 提交到公开仓库。**
 
-## 4. 创建 D1、KV、R2，并把 id 填回去
+### 4. 创建 D1、KV、R2，并把 id 填回去
 
 ```bash
 pnpm --dir worker exec wrangler d1 create ange-panel
@@ -53,7 +111,7 @@ R2 不用填 id。保持 `bucket_name = "ange-panel-uploads"`，和上面创建�
 
 `database_name` 保持 `ange-panel`。后面的迁移和重置命令用的就是这个名字。
 
-## 5. 执行迁移
+### 5. 执行迁移
 
 Wrangler 4 的 D1 命令默认打到**本地**库。要对着你的账号执行，必须加 `--remote`：
 
@@ -63,7 +121,7 @@ pnpm --dir worker exec wrangler d1 migrations apply ange-panel --remote --config
 
 这会应用 `worker/migrations/0001_init.sql`。只想在本机看一眼时，把 `--remote` 换成 `--local`。
 
-## 6. 设置密钥
+### 6. 设置密钥
 
 每条 `wrangler secret put` 都会立刻发布一个新版本。可以先做完第 8 步的 dry-run，再回来执行这里。
 
@@ -86,7 +144,7 @@ pnpm --dir worker exec wrangler secret put RESEND_API_KEY
 pnpm --dir worker exec wrangler secret put RESEND_FROM
 ```
 
-## 7. 前端静态文件
+### 7. 前端静态文件
 
 直接用仓库根目录里已经提交的 `dist/`。部署读的就是这个目录。
 
@@ -94,7 +152,7 @@ pnpm --dir worker exec wrangler secret put RESEND_FROM
 
 `seed/` 不要打进 Worker。种子数据大约 26 MB，图标和上传文件走 R2。
 
-## 8. 检查，然后发布
+### 8. 检查，然后发布
 
 仍在仓库根目录：
 
@@ -118,7 +176,7 @@ pnpm --dir worker exec wrangler deploy --config ../wrangler.toml
 
 发布成功后，Wrangler 会打印 Worker 的 URL。Workers 上不能在线升级二进制，`system/update/apply` 会固定失败。登录请求头是 `token`，不是 `Authorization`。
 
-## 9. 发布后立刻改密码
+### 9. 发布后立刻改密码
 
 打开上一步打印的 URL，登录。
 
@@ -146,7 +204,9 @@ pnpm --dir worker exec wrangler d1 execute ange-panel --remote --config ../wrang
 
 ## 11. 出了问题先看这里
 
-- **还是全 0 的 id。** `wrangler.toml` 里的 `database_id` 或 KV `id` 仍是占位符。回到第 4 步，换成创建命令打印的值。
+- **Cloudflare Git 构建报 `ERR_PNPM_OUTDATED_LOCKFILE`。** Cloudflare 默认在根目录执行了旧前端的 `pnpm install --frozen-lockfile`。在 Workers 构建变量中添加 `SKIP_DEPENDENCY_INSTALL=true` 并在构建命令使用 `pnpm --dir worker install --no-frozen-lockfile` 即可。
+- **首次打开面板提示「数据库出错」（`code: 1200`）。** D1 数据库尚未完成建表（或旧版 `init.ts` 中 `DB.exec()` 在生产 D1 上不支持多行 DDL）。在 D1 控制台执行 `worker/migrations/0001_init.sql` 或运行 `pnpm --dir worker exec wrangler d1 migrations apply ange-panel --remote --config ../wrangler.toml` 后刷新即可。
+- **还是全 0 的 id。** `wrangler.toml` 里的 `database_id` 或 KV `id` 仍是占位符。回到第 4 步（或方式 A 的构建命令），换成创建命令打印的值。
 - **改了密码但线上没变。** 多半忘了 `--remote`。Wrangler 4 不加这个参数只改本机数据库。
 - **Error 1102。** Worker 超出免费版 10 ms CPU。把 `worker/src/password.ts` 里的 `PBKDF2_ITERATIONS` 再调低，然后重新跑第 8 步的测试和 dry-run，再自己部署。
 - **Error 1027。** 当天请求超过免费版 10 万次，UTC 午夜重置。静态页面本身不应计入这个数；不要把 `run_worker_first` 改回 `true`。
