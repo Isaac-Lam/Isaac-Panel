@@ -25,6 +25,8 @@
 
 </div>
 
+本 fork 可以部署到 **Cloudflare Workers 免费版**：[安装步骤](#cloudflare-workers-free) · [完整教程 DEPLOY_CLOUDFLARE.md](./DEPLOY_CLOUDFLARE.md)
+
 ---
 
 ## ✨ 界面预览与核心亮点
@@ -188,7 +190,80 @@
 
 ---
 
+<a id="cloudflare-workers-free"></a>
+
+## Cloudflare Workers 免费版部署
+
+这是本 fork 的部署方式。命令都在**仓库根目录**执行。这篇 README **不会替你发布**；最后的 `wrangler deploy` 需要你在自己的 Cloudflare 账号上运行。完整的 11 步、排错和免费版限额附录在 [DEPLOY_CLOUDFLARE.md](./DEPLOY_CLOUDFLARE.md)。
+
+不要使用全局安装的 Wrangler 3。先确认用的是本仓库的 Wrangler，应打印 `4.171.0`：
+
+```bash
+pnpm --dir worker exec wrangler --version
+```
+
+需要 Node.js 22、pnpm 和一个 Cloudflare 账号。Wrangler 4 不支持 Node.js 16。
+
+登录，并复制配置：
+
+```bash
+pnpm --dir worker exec wrangler login
+cp wrangler.toml.example wrangler.toml
+```
+
+创建 D1、KV 和 R2。免费版账号最多 10 个 D1 数据库，不要多建。
+
+```bash
+pnpm --dir worker exec wrangler d1 create ange-panel
+pnpm --dir worker exec wrangler kv namespace create ange-panel-kv
+pnpm --dir worker exec wrangler r2 bucket create ange-panel-uploads
+```
+
+把 `wrangler.toml` 里的全 0 占位符换成命令打印的值：`database_id` 换成 D1 的 `database_id`，KV 的 `id` 换成 KV 的 `id`。R2 不用填 id，保持 `bucket_name = "ange-panel-uploads"` 与桶名一致。不要把密码写进这个文件。
+
+Wrangler 4 的 D1 命令默认只改本地库。对你的账号执行迁移必须加 `--remote`：
+
+```bash
+pnpm --dir worker exec wrangler d1 migrations apply ange-panel --remote --config ../wrangler.toml
+```
+
+设置密钥。`ADMIN_USERNAME` 和 `ADMIN_PASSWORD` 必须成对设置；两个都不设置时，第一次请求会创建 `admin` / `admin`，登录后要立刻改密码。`SESSION_SECRET` 可选。不需要邮件就不要设置 Resend。每条 `secret put` 都会立刻发布一个新版本，可以先做完下面的 dry-run 再执行。
+
+```bash
+pnpm --dir worker exec wrangler secret put ADMIN_USERNAME
+pnpm --dir worker exec wrangler secret put ADMIN_PASSWORD
+pnpm --dir worker exec wrangler secret put SESSION_SECRET
+pnpm --dir worker exec wrangler secret put RESEND_API_KEY
+pnpm --dir worker exec wrangler secret put RESEND_FROM
+```
+
+使用仓库里已经提交的 `dist/`。不要为了部署运行 `pnpm run build`，否则 `src/` 里较旧的 Vite 界面可能覆盖 `dist/`，并丢掉 `dist/_headers`。
+
+先检查，再由你自己发布。`--dry-run` 只打包，不会部署：
+
+```bash
+pnpm --dir worker exec tsc --noEmit -p tsconfig.json
+pnpm --dir worker test
+WRANGLER_SEND_METRICS=false pnpm --dir worker exec wrangler deploy --dry-run --config ../wrangler.toml
+```
+
+确认没问题后，自己执行：
+
+```bash
+pnpm --dir worker exec wrangler deploy --config ../wrangler.toml
+```
+
+打开 Wrangler 打印的 Worker URL 并登录。如果仍是默认的 `admin` / `admin`，马上修改密码。
+
+从旧版 Go 应用迁来的 bcrypt 账号不会在线校验：登录返回 HTTP 200，正文 `code` 为 `1008`。重置必须加 `--remote`，并用单引号包住哈希。完整命令在 [DEPLOY_CLOUDFLARE.md 第 10 节](./DEPLOY_CLOUDFLARE.md#10-从旧版-go-应用迁-bcrypt-账号)。
+
+排错（占位 id 没换、忘了 `--remote`、Error 1102、Error 1027、内网图标抓不到）和免费版限额见同一篇教程的第 11 节与附录。
+
+---
+
 ## 🐳 Docker 部署（推荐）
+
+下面的 Docker、Linux 与 OpenWrt 是上游 AnGe-Panel 的原有部署方式。部署到 Cloudflare Workers 免费版请用上一节。
 
 在支持 Docker 的设备上执行以下命令即可一键启动：
 
@@ -332,6 +407,7 @@ sh /tmp/install-openwrt.sh --upgrade
 
 - [中文文档](./README.md)
 - [English Documentation](./README_EN.md)
+- [Cloudflare Workers 免费版部署教程](./DEPLOY_CLOUDFLARE.md)
 - [完整更新日志（UPDATELOG.md）](./UPDATELOG.md)
 
 ---
