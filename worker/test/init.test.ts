@@ -79,6 +79,29 @@ describe('idempotent initialization', () => {
     expect(builtin.json.code).toBe(1003)
   })
 
+  test('auto-init uses prepared batch statements instead of multiline D1.exec', async () => {
+    const env = createTestEnv()
+    ;(env.DB as unknown as { exec: (sql: string) => Promise<unknown> }).exec = async () => {
+      throw new Error('D1.exec rejects multiline DDL in production')
+    }
+    const app = createTestApp()
+    const res = await callApi(app, env, '/api/openness/loginConfig')
+    expect(res.json.code).toBe(0)
+    const tables = await env.DB.prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
+    ).all<{ name: string }>()
+    expect(tables.results.map(r => r.name).sort()).toEqual([
+      'file',
+      'item_icon',
+      'item_icon_group',
+      'module_config',
+      'notice',
+      'system_setting',
+      'user',
+      'user_config',
+    ])
+  })
+
   test('migration creates the eight AutoMigrate tables and does not reference seed or uploads', () => {
     const sql = migrationSql.toLowerCase()
     for (const table of ['user', 'system_setting', 'item_icon', 'user_config', 'file', 'item_icon_group', 'module_config', 'notice'])

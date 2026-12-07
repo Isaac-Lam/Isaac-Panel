@@ -11,9 +11,20 @@ async function tableExists(db: D1Database, name: string) {
   return Boolean(row?.name)
 }
 
+function splitSqlStatements(sql: string): string[] {
+  return sql
+    .split(';')
+    .map(statement => statement.trim())
+    .filter(Boolean)
+}
+
 export async function ensureInit(env: Env) {
-  if (!await tableExists(env.DB, 'user'))
-    await env.DB.exec(migrationSql)
+  if (!await tableExists(env.DB, 'user')) {
+    const statements = splitSqlStatements(migrationSql)
+      .map(statement => env.DB.prepare(statement).bind())
+    if (statements.length > 0)
+      await env.DB.batch(statements)
+  }
   await ensureAdmin(env)
 }
 
